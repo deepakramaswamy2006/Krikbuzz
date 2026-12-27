@@ -1,3 +1,4 @@
+import { apiUrl } from './endpoints';
 import {
   adminMatchStatusSchema,
   adminSimulateStepResponseSchema,
@@ -119,7 +120,7 @@ async function apiRequest<T>(
 
   let response: Response;
   try {
-    response = await fetch(path, { ...rest, headers: requestHeaders });
+    response = await fetch(apiUrl(path), { ...rest, headers: requestHeaders });
   } catch {
     throw new ApiError(0, 'Unable to reach the server. Please check your connection and try again.');
   }

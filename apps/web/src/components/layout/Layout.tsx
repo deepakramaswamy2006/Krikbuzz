@@ -1,3 +1,4 @@
+import { apiUrl } from '../../lib/endpoints';
 import { useEffect, useState, type ReactNode } from 'react';
 import { NavLink, Link, Outlet, useLocation, useNavigate } from 'react-router';
 import { Menu, X, ChevronDown, ArrowUpRight, Zap } from 'lucide-react';
@@ -93,7 +94,7 @@ function Navigation() {
 }
 function Footer() {
   const health = useQuery({ queryKey: ['health'], queryFn: async () => {
-    const response = await fetch('/api/health');
+    const response = await fetch(apiUrl('/api/health'));
     if (!response.ok) throw new Error('API unavailable');
     return healthResponseSchema.parse(await response.json());
   }, retry: false, staleTime: 60000 });

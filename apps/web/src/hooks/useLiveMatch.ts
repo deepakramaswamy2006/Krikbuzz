@@ -1,3 +1,4 @@
+import { websocketOrigin } from '../lib/endpoints';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   wsServerEventSchema,
@@ -253,7 +254,7 @@ export function useLiveMatch(
   const baseReconnectDelayMs = options?.baseReconnectDelayMs ?? DEFAULT_BASE_RECONNECT_MS;
   const maxReconnectDelayMs = options?.maxReconnectDelayMs ?? DEFAULT_MAX_RECONNECT_MS;
   const httpFallbackIntervalMs = options?.httpFallbackIntervalMs ?? DEFAULT_HTTP_FALLBACK_MS;
-  const wsBaseUrl = options?.wsBaseUrl;
+  const wsBaseUrl = options?.wsBaseUrl ?? websocketOrigin();
 
   const [match, setMatch] = useState<MatchDetail | null>(null);
   const [balls, setBalls] = useState<BallEvent[]>([]);
