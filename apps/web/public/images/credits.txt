@@ -1,0 +1,23 @@
+Krikbuzz Live prototype image credits
+
+stadium-dusk.webp
+Trent Bridge at Night by PaddyBriggs, public domain.
+https://commons.wikimedia.org/wiki/File:Trent_Bridge_at_Night.JPG
+Cropped, resized to a wide composition, screen detail blurred, and converted to WebP.
+
+mcg-night.webp
+MCG under lights by Pattav2, public domain.
+https://commons.wikimedia.org/wiki/File:MCG_under_lights.jpg
+Resized and converted to WebP.
+
+melbourne.webp
+MCG (Melbourne Cricket Ground) by Donaldytong, public domain.
+https://commons.wikimedia.org/wiki/File:MCG_(Melbourne_Cricket_Ground).jpg
+Resized and converted to WebP.
+
+edgbaston.webp
+Edgbaston by PaddyBriggs, public domain.
+https://commons.wikimedia.org/wiki/File:Edgbaston.jpg
+Resized and converted to WebP.
+
+Photographs illustrate the interface. Match names, teams and scores are fictional.
