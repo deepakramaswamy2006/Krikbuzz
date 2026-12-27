@@ -316,6 +316,7 @@ export async function completeWithGroq(
     });
   }
 
+  const model = options.feature === 'moderation' ? cfg.moderationModel : cfg.model;
   const maxRetries = options.maxRetries ?? 1;
   const timeoutMs = options.timeoutMs ?? cfg.timeoutMs;
 
@@ -326,23 +327,27 @@ export async function completeWithGroq(
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       let attemptStart = Date.now();
       try {
-        const result = await groqRequestManager.schedule(options.feature, async () => {
-          attemptStart = Date.now();
-          const rawResult = await activeTransport({
-            apiKey: cfg.apiKey!,
-            model: cfg.model,
-            messages,
-            maxTokens: options.maxTokens ?? 140,
-            temperature: options.temperature ?? 0.2,
-            timeoutMs,
-          });
-          return typeof rawResult === 'string'
-            ? { text: rawResult, rateLimit: undefined }
-            : rawResult;
-        });
+        const result = await groqRequestManager.schedule(
+          options.feature,
+          async () => {
+            attemptStart = Date.now();
+            const rawResult = await activeTransport({
+              apiKey: cfg.apiKey!,
+              model,
+              messages,
+              maxTokens: options.maxTokens ?? 140,
+              temperature: options.temperature ?? 0.2,
+              timeoutMs,
+            });
+            return typeof rawResult === 'string'
+              ? { text: rawResult, rateLimit: undefined }
+              : rawResult;
+          },
+          model,
+        );
 
         const latencyMs = Date.now() - attemptStart;
-        groqRequestManager.recordSuccess(options.feature, latencyMs, result.rateLimit);
+        groqRequestManager.recordSuccess(options.feature, latencyMs, result.rateLimit, model);
         await recordAiLog({
           feature: options.feature,
           matchId: options.matchId,
@@ -370,13 +375,13 @@ export async function completeWithGroq(
               error.message.toLowerCase().includes('timeout')));
 
         if (isTimeout) {
-          groqRequestManager.recordTimeout(options.feature, attemptLatency);
+          groqRequestManager.recordTimeout(options.feature, attemptLatency, model);
           const latencyMs = Date.now() - startedAt;
           logger.warn(
             {
               feature: options.feature,
               matchId: options.matchId,
-              model: cfg.model,
+              model,
               latencyMs,
               category: 'timeout',
             },
@@ -406,12 +411,13 @@ export async function completeWithGroq(
             options.feature,
             attemptLatency,
             classified.rateLimit,
+            model,
           );
         } else {
-          groqRequestManager.recordError(options.feature, attemptLatency);
+          groqRequestManager.recordError(options.feature, attemptLatency, model);
         }
 
-        if (!classified.retryable || groqRequestManager.isCircuitOpen()) {
+        if (!classified.retryable || groqRequestManager.isCircuitOpen(Date.now(), model)) {
           break;
         }
 
@@ -432,7 +438,7 @@ export async function completeWithGroq(
       {
         feature: options.feature,
         matchId: options.matchId,
-        model: cfg.model,
+        model,
         latencyMs,
         category: classified.code,
         httpStatus: classified.httpStatus,

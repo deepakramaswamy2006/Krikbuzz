@@ -110,7 +110,8 @@ export async function moderateChatMessage(
       {
         feature: 'moderation',
         matchId,
-        maxTokens: 40,
+        maxTokens: 1024,
+        timeoutMs: cfg.moderationTimeoutMs,
         temperature: 0,
         maxRetries: 1,
         dedupeKey: `moderation:${matchId}:${text.trim().toLowerCase().slice(0, 120)}`,

@@ -55,11 +55,12 @@ export interface RedisAdapter {
     minIntervalMs: number;
     leaseToken: string;
     leaseTtlMs: number;
+    model?: string;
   }): Promise<DistributedAiSlotResult>;
   releaseAiSlot(leaseToken: string): Promise<void>;
-  getSharedAiCircuit(now: number): Promise<SharedAiCircuitRecord | null>;
-  setSharedAiCircuit(openUntil: number, reason: string, now: number): Promise<void>;
-  clearSharedAiCircuit(): Promise<void>;
+  getSharedAiCircuit(now: number, model?: string): Promise<SharedAiCircuitRecord | null>;
+  setSharedAiCircuit(openUntil: number, reason: string, now: number, model?: string): Promise<void>;
+  clearSharedAiCircuit(model?: string): Promise<void>;
 }
 
 const LUA_INCR_WINDOW = `
@@ -147,6 +148,10 @@ return { 'acquired', '0', '' }
 const AI_CIRCUIT_KEY = 'krikbuzz:ai:circuit';
 const AI_NEXT_AT_KEY = 'krikbuzz:ai:next_at';
 const AI_LEASES_KEY = 'krikbuzz:ai:active_leases';
+
+function aiCircuitKey(model?: string): string {
+  return model ? `${AI_CIRCUIT_KEY}:${model}` : AI_CIRCUIT_KEY;
+}
 
 class IoRedisAdapter implements RedisAdapter {
   private readonly url: string;
@@ -396,6 +401,7 @@ class IoRedisAdapter implements RedisAdapter {
     minIntervalMs: number;
     leaseToken: string;
     leaseTtlMs: number;
+    model?: string;
   }): Promise<DistributedAiSlotResult> {
     if (!this.cmdClient || this.cmdClient.status !== 'ready') {
       return { status: 'unavailable', waitMs: 0 };
@@ -403,7 +409,7 @@ class IoRedisAdapter implements RedisAdapter {
     const raw = (await this.cmdClient.eval(
       LUA_ACQUIRE_AI_SLOT,
       3,
-      AI_CIRCUIT_KEY,
+      aiCircuitKey(params.model),
       AI_NEXT_AT_KEY,
       AI_LEASES_KEY,
       String(params.now),
@@ -426,9 +432,9 @@ class IoRedisAdapter implements RedisAdapter {
     await this.cmdClient.zrem(AI_LEASES_KEY, leaseToken);
   }
 
-  async getSharedAiCircuit(now: number): Promise<SharedAiCircuitRecord | null> {
+  async getSharedAiCircuit(now: number, model?: string): Promise<SharedAiCircuitRecord | null> {
     if (!this.cmdClient || this.cmdClient.status !== 'ready') return null;
-    const raw = await this.cmdClient.get(AI_CIRCUIT_KEY);
+    const raw = await this.cmdClient.get(aiCircuitKey(model));
     if (!raw) return null;
     const sep = raw.indexOf('|');
     const openUntil = Number(sep >= 0 ? raw.slice(0, sep) : raw);
@@ -439,15 +445,20 @@ class IoRedisAdapter implements RedisAdapter {
     return { openUntil, reason };
   }
 
-  async setSharedAiCircuit(openUntil: number, reason: string, now: number): Promise<void> {
+  async setSharedAiCircuit(
+    openUntil: number,
+    reason: string,
+    now: number,
+    model?: string,
+  ): Promise<void> {
     if (!this.cmdClient || this.cmdClient.status !== 'ready') return;
     const ttlMs = Math.max(100, openUntil - now);
-    await this.cmdClient.set(AI_CIRCUIT_KEY, `${openUntil}|${reason}`, 'PX', ttlMs);
+    await this.cmdClient.set(aiCircuitKey(model), `${openUntil}|${reason}`, 'PX', ttlMs);
   }
 
-  async clearSharedAiCircuit(): Promise<void> {
+  async clearSharedAiCircuit(model?: string): Promise<void> {
     if (!this.cmdClient || this.cmdClient.status !== 'ready') return;
-    await this.cmdClient.del(AI_CIRCUIT_KEY);
+    await this.cmdClient.del(aiCircuitKey(model));
   }
 }
 
@@ -582,10 +593,11 @@ export class InMemoryRedisCluster {
     minIntervalMs: number;
     leaseToken: string;
     leaseTtlMs: number;
+    model?: string;
   }): DistributedAiSlotResult {
     if (this.down) return { status: 'unavailable', waitMs: 0 };
     const effectiveNow = Math.max(params.now, this.now());
-    const circuit = this.getSharedAiCircuit(effectiveNow);
+    const circuit = this.getSharedAiCircuit(effectiveNow, params.model);
     if (circuit) {
       return {
         status: 'circuit_open',
@@ -627,31 +639,32 @@ export class InMemoryRedisCluster {
     this.zsets.get(AI_LEASES_KEY)?.delete(leaseToken);
   }
 
-  getSharedAiCircuit(now: number): SharedAiCircuitRecord | null {
+  getSharedAiCircuit(now: number, model?: string): SharedAiCircuitRecord | null {
     if (this.down) return null;
-    this.pruneKey(AI_CIRCUIT_KEY);
-    const entry = this.kv.get(AI_CIRCUIT_KEY);
+    const key = aiCircuitKey(model);
+    this.pruneKey(key);
+    const entry = this.kv.get(key);
     if (!entry) return null;
     const sep = entry.value.indexOf('|');
     const openUntil = Number(sep >= 0 ? entry.value.slice(0, sep) : entry.value);
     const reason = sep >= 0 ? entry.value.slice(sep + 1) : 'unknown';
     if (!Number.isFinite(openUntil) || openUntil <= now) {
-      this.kv.delete(AI_CIRCUIT_KEY);
+      this.kv.delete(key);
       return null;
     }
     return { openUntil, reason };
   }
 
-  setSharedAiCircuit(openUntil: number, reason: string, now: number): void {
+  setSharedAiCircuit(openUntil: number, reason: string, now: number, model?: string): void {
     if (this.down) return;
-    this.kv.set(AI_CIRCUIT_KEY, {
+    this.kv.set(aiCircuitKey(model), {
       value: `${openUntil}|${reason}`,
       expiresAt: now + Math.max(100, openUntil - now),
     });
   }
 
-  clearSharedAiCircuit(): void {
-    this.kv.delete(AI_CIRCUIT_KEY);
+  clearSharedAiCircuit(model?: string): void {
+    this.kv.delete(aiCircuitKey(model));
   }
 
   subscribe(channel: string, handler: (channel: string, msg: string) => void): void {
@@ -752,17 +765,17 @@ export class InMemoryRedisCluster {
       releaseAiSlot: async (leaseToken) => {
         this.releaseAiSlot(leaseToken);
       },
-      getSharedAiCircuit: async (now) => {
+      getSharedAiCircuit: async (now, model) => {
         if (!connected) return null;
-        return this.getSharedAiCircuit(now);
+        return this.getSharedAiCircuit(now, model);
       },
-      setSharedAiCircuit: async (openUntil, reason, now) => {
+      setSharedAiCircuit: async (openUntil, reason, now, model) => {
         if (!connected) return;
-        this.setSharedAiCircuit(openUntil, reason, now);
+        this.setSharedAiCircuit(openUntil, reason, now, model);
       },
-      clearSharedAiCircuit: async () => {
+      clearSharedAiCircuit: async (model) => {
         if (!connected) return;
-        this.clearSharedAiCircuit();
+        this.clearSharedAiCircuit(model);
       },
     };
   }
@@ -1037,6 +1050,7 @@ export class RedisService {
     minIntervalMs: number;
     leaseToken: string;
     leaseTtlMs: number;
+    model?: string;
   }): Promise<DistributedAiSlotResult> {
     if (!this.adapter || !this.isConnected()) {
       return { status: 'unavailable', waitMs: 0 };
@@ -1053,19 +1067,24 @@ export class RedisService {
     await this.adapter.releaseAiSlot(leaseToken).catch(() => undefined);
   }
 
-  async getSharedAiCircuit(now: number): Promise<SharedAiCircuitRecord | null> {
+  async getSharedAiCircuit(now: number, model?: string): Promise<SharedAiCircuitRecord | null> {
     if (!this.adapter || !this.isConnected()) return null;
-    return this.adapter.getSharedAiCircuit(now).catch(() => null);
+    return this.adapter.getSharedAiCircuit(now, model).catch(() => null);
   }
 
-  async setSharedAiCircuit(openUntil: number, reason: string, now: number): Promise<void> {
+  async setSharedAiCircuit(
+    openUntil: number,
+    reason: string,
+    now: number,
+    model?: string,
+  ): Promise<void> {
     if (!this.adapter || !this.isConnected()) return;
-    await this.adapter.setSharedAiCircuit(openUntil, reason, now).catch(() => undefined);
+    await this.adapter.setSharedAiCircuit(openUntil, reason, now, model).catch(() => undefined);
   }
 
-  async clearSharedAiCircuit(): Promise<void> {
+  async clearSharedAiCircuit(model?: string): Promise<void> {
     if (!this.adapter || !this.isConnected()) return;
-    await this.adapter.clearSharedAiCircuit().catch(() => undefined);
+    await this.adapter.clearSharedAiCircuit(model).catch(() => undefined);
   }
 }
 

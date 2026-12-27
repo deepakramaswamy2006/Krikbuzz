@@ -221,10 +221,36 @@ export class GroqManagerRejectionError extends Error {
 interface QueuedTask<T> {
   seqId: number;
   feature: AiFeature;
+  model: string;
   priority: number;
   execute: () => Promise<T>;
   resolve: (value: T) => void;
   reject: (reason?: unknown) => void;
+}
+
+interface ModelCircuitEntry {
+  circuitState: CircuitState;
+  circuitReason: RateLimitSubtype | null;
+  openUntil: number;
+  consecutiveRateLimits: number;
+  halfOpenProbeInFlight: boolean;
+}
+
+const DEFAULT_MODEL_KEY = 'default';
+
+function normalizeModelKey(model?: string): string {
+  const trimmed = model?.trim();
+  return trimmed || DEFAULT_MODEL_KEY;
+}
+
+function createEmptyCircuitEntry(): ModelCircuitEntry {
+  return {
+    circuitState: 'CLOSED',
+    circuitReason: null,
+    openUntil: 0,
+    consecutiveRateLimits: 0,
+    halfOpenProbeInFlight: false,
+  };
 }
 
 function readDefaultManagerConfig(): GroqManagerConfig {
@@ -267,11 +293,8 @@ export class GroqRequestManager {
   private pacingTimer: ReturnType<typeof setTimeout> | null = null;
   private inFlightByDedupeKey = new Map<string, Promise<unknown>>();
 
-  private circuitState: CircuitState = 'CLOSED';
-  private circuitReason: RateLimitSubtype | null = null;
-  private openUntil = 0;
-  private consecutiveRateLimits = 0;
-  private halfOpenProbeInFlight = false;
+  private circuitsByModel = new Map<string, ModelCircuitEntry>();
+  private primaryCircuitModel = DEFAULT_MODEL_KEY;
   private lastRateLimit: GroqRateLimitInfo | null = null;
 
   private features: Record<AiFeature, FeatureMetrics> = {
@@ -301,6 +324,29 @@ export class GroqRequestManager {
     };
   }
 
+  private getOrCreateCircuit(model?: string): ModelCircuitEntry {
+    const key = normalizeModelKey(model);
+    let entry = this.circuitsByModel.get(key);
+    if (!entry) {
+      entry = createEmptyCircuitEntry();
+      this.circuitsByModel.set(key, entry);
+    }
+    return entry;
+  }
+
+  private getSnapshotCircuitKey(preferredModel?: string): string {
+    if (preferredModel && this.circuitsByModel.has(preferredModel)) {
+      return preferredModel;
+    }
+    if (this.circuitsByModel.has(DEFAULT_MODEL_KEY)) {
+      return DEFAULT_MODEL_KEY;
+    }
+    for (const [key, entry] of this.circuitsByModel.entries()) {
+      if (entry.circuitState !== 'CLOSED') return key;
+    }
+    return this.primaryCircuitModel;
+  }
+
   reset(override?: Partial<GroqManagerConfig>): void {
     if (this.pacingTimer) {
       clearTimeout(this.pacingTimer);
@@ -313,11 +359,8 @@ export class GroqRequestManager {
     this.activeRequests = 0;
     this.distributedAcquiring = false;
     this.lastDispatchAt = 0;
-    this.circuitState = 'CLOSED';
-    this.circuitReason = null;
-    this.openUntil = 0;
-    this.consecutiveRateLimits = 0;
-    this.halfOpenProbeInFlight = false;
+    this.circuitsByModel.clear();
+    this.primaryCircuitModel = DEFAULT_MODEL_KEY;
     this.lastRateLimit = null;
     this.features = {
       commentary: createEmptyFeatureMetrics(),
@@ -331,21 +374,29 @@ export class GroqRequestManager {
     };
   }
 
-  getCircuitState(now = Date.now()): { state: CircuitState; cooldownRemainingMs: number } {
-    if (this.circuitState === 'OPEN') {
-      const remaining = Math.max(0, this.openUntil - now);
+  getCircuitState(
+    now = Date.now(),
+    model?: string,
+  ): { state: CircuitState; cooldownRemainingMs: number } {
+    const key = model !== undefined ? normalizeModelKey(model) : this.getSnapshotCircuitKey();
+    const entry = this.circuitsByModel.get(key);
+    if (!entry) {
+      return { state: 'CLOSED', cooldownRemainingMs: 0 };
+    }
+    if (entry.circuitState === 'OPEN') {
+      const remaining = Math.max(0, entry.openUntil - now);
       if (remaining > 0) {
         return { state: 'OPEN', cooldownRemainingMs: remaining };
       }
-      this.circuitState = 'HALF_OPEN';
-      this.halfOpenProbeInFlight = false;
-      logger.info({ to: 'HALF_OPEN' }, 'Groq circuit breaker cooldown elapsed');
+      entry.circuitState = 'HALF_OPEN';
+      entry.halfOpenProbeInFlight = false;
+      logger.info({ model: key, to: 'HALF_OPEN' }, 'Groq circuit breaker cooldown elapsed');
     }
-    return { state: this.circuitState, cooldownRemainingMs: 0 };
+    return { state: entry.circuitState, cooldownRemainingMs: 0 };
   }
 
-  isCircuitOpen(now = Date.now()): boolean {
-    return this.getCircuitState(now).state === 'OPEN';
+  isCircuitOpen(now = Date.now(), model?: string): boolean {
+    return this.getCircuitState(now, model).state === 'OPEN';
   }
 
   async executeWithDedupe<T>(
@@ -373,24 +424,32 @@ export class GroqRequestManager {
     return promise;
   }
 
-  schedule<T>(feature: AiFeature, task: () => Promise<T>): Promise<T> {
+  schedule<T>(feature: AiFeature, task: () => Promise<T>, model?: string): Promise<T> {
     this.features[feature].requests += 1;
+    const modelKey = normalizeModelKey(model);
+    if (feature !== 'moderation' && modelKey !== DEFAULT_MODEL_KEY) {
+      this.primaryCircuitModel = modelKey;
+    }
 
-    const circuit = this.getCircuitState();
+    const circuit = this.getCircuitState(Date.now(), modelKey);
+    const entry = this.circuitsByModel.get(modelKey);
     if (circuit.state === 'OPEN') {
       this.features[feature].queueRejections += 1;
       throw new GroqManagerRejectionError(
         'circuit_open',
-        `Groq circuit breaker is OPEN for another ${circuit.cooldownRemainingMs}ms.`,
+        `Groq circuit breaker (${modelKey}) is OPEN for another ${circuit.cooldownRemainingMs}ms.`,
         circuit.cooldownRemainingMs,
       );
     }
 
-    if (circuit.state === 'HALF_OPEN' && (this.halfOpenProbeInFlight || this.activeRequests > 0)) {
+    if (
+      circuit.state === 'HALF_OPEN' &&
+      ((entry?.halfOpenProbeInFlight ?? false) || this.activeRequests > 0)
+    ) {
       this.features[feature].queueRejections += 1;
       throw new GroqManagerRejectionError(
         'circuit_open',
-        'Groq circuit breaker HALF_OPEN probe already in progress.',
+        `Groq circuit breaker (${modelKey}) HALF_OPEN probe already in progress.`,
         0,
       );
     }
@@ -434,6 +493,7 @@ export class GroqRequestManager {
       const item: QueuedTask<T> = {
         seqId: this.nextSeqId++,
         feature,
+        model: modelKey,
         priority: FEATURE_PRIORITY[feature],
         execute: task,
         resolve,
@@ -443,6 +503,43 @@ export class GroqRequestManager {
       this.queue.sort((a, b) => b.priority - a.priority || a.seqId - b.seqId);
       this.drain();
     });
+  }
+
+  private rejectOpenQueuedTasks(now = Date.now()): void {
+    const remaining: Array<QueuedTask<unknown>> = [];
+    for (const item of this.queue) {
+      const circuit = this.getCircuitState(now, item.model);
+      if (circuit.state === 'OPEN') {
+        this.features[item.feature].queueRejections += 1;
+        item.reject(
+          new GroqManagerRejectionError(
+            'circuit_open',
+            `Groq circuit breaker (${item.model}) opened while request was queued.`,
+            circuit.cooldownRemainingMs,
+          ),
+        );
+      } else {
+        remaining.push(item);
+      }
+    }
+    this.queue = remaining;
+  }
+
+  private pickNextEligibleIndex(now = Date.now()): number {
+    for (let i = 0; i < this.queue.length; i += 1) {
+      const item = this.queue[i];
+      const circuit = this.getCircuitState(now, item.model);
+      const entry = this.circuitsByModel.get(item.model);
+      if (circuit.state === 'OPEN') continue;
+      if (
+        circuit.state === 'HALF_OPEN' &&
+        ((entry?.halfOpenProbeInFlight ?? false) || this.activeRequests > 0)
+      ) {
+        continue;
+      }
+      return i;
+    }
+    return -1;
   }
 
   private drain(): void {
@@ -456,27 +553,11 @@ export class GroqRequestManager {
     }
 
     while (this.queue.length > 0 && this.activeRequests < this.config.globalConcurrency) {
-      const circuit = this.getCircuitState();
-      if (circuit.state === 'OPEN') {
-        const queued = this.queue.splice(0);
-        for (const item of queued) {
-          this.features[item.feature].queueRejections += 1;
-          item.reject(
-            new GroqManagerRejectionError(
-              'circuit_open',
-              'Groq circuit breaker opened while request was queued.',
-              circuit.cooldownRemainingMs,
-            ),
-          );
-        }
-        return;
-      }
-
-      if (circuit.state === 'HALF_OPEN' && (this.halfOpenProbeInFlight || this.activeRequests > 0)) {
-        return;
-      }
-
       const now = Date.now();
+      this.rejectOpenQueuedTasks(now);
+      const nextIndex = this.pickNextEligibleIndex(now);
+      if (nextIndex < 0) return;
+
       const elapsed = this.lastDispatchAt > 0 ? now - this.lastDispatchAt : this.config.minIntervalMs;
       if (elapsed < this.config.minIntervalMs) {
         const waitMs = this.config.minIntervalMs - elapsed;
@@ -487,11 +568,13 @@ export class GroqRequestManager {
         return;
       }
 
-      const next = this.queue.shift();
+      const [next] = this.queue.splice(nextIndex, 1);
       if (!next) return;
 
+      const circuit = this.getCircuitState(now, next.model);
+      const entry = this.getOrCreateCircuit(next.model);
       if (circuit.state === 'HALF_OPEN') {
-        this.halfOpenProbeInFlight = true;
+        entry.halfOpenProbeInFlight = true;
       }
       this.activeRequests += 1;
       this.lastDispatchAt = Date.now();
@@ -504,8 +587,8 @@ export class GroqRequestManager {
           next.reject(err);
         } finally {
           this.activeRequests = Math.max(0, this.activeRequests - 1);
-          if (this.circuitState === 'HALF_OPEN') {
-            this.halfOpenProbeInFlight = false;
+          if (entry.circuitState === 'HALF_OPEN') {
+            entry.halfOpenProbeInFlight = false;
           }
           this.drain();
         }
@@ -519,25 +602,15 @@ export class GroqRequestManager {
 
     try {
       while (this.queue.length > 0 && this.activeRequests < this.config.globalConcurrency) {
-        const circuit = this.getCircuitState();
-        if (circuit.state === 'OPEN') {
-          const queued = this.queue.splice(0);
-          for (const item of queued) {
-            this.features[item.feature].queueRejections += 1;
-            item.reject(
-              new GroqManagerRejectionError(
-                'circuit_open',
-                'Groq circuit breaker is OPEN.',
-                circuit.cooldownRemainingMs,
-              ),
-            );
-          }
-          return;
-        }
+        const now = Date.now();
+        this.rejectOpenQueuedTasks(now);
+        const candidateIdx = this.pickNextEligibleIndex(now);
+        if (candidateIdx < 0) return;
 
-        if (circuit.state === 'HALF_OPEN' && (this.halfOpenProbeInFlight || this.activeRequests > 0)) {
-          return;
-        }
+        const candidate = this.queue[candidateIdx];
+        const candidateModel = candidate.model;
+        const candidateCircuit = this.getCircuitState(now, candidateModel);
+        const entry = this.getOrCreateCircuit(candidateModel);
 
         const leaseToken = randomUUID();
         const slot = await this.redis.tryAcquireAiSlot({
@@ -546,26 +619,17 @@ export class GroqRequestManager {
           minIntervalMs: this.config.minIntervalMs,
           leaseToken,
           leaseTtlMs: 8000,
+          model: candidateModel,
         });
 
         if (slot.status === 'circuit_open') {
-          this.circuitState = 'OPEN';
-          this.openUntil = Date.now() + slot.waitMs;
+          entry.circuitState = 'OPEN';
+          entry.openUntil = Date.now() + slot.waitMs;
           if (slot.circuitReason) {
-            this.circuitReason = slot.circuitReason as RateLimitSubtype;
+            entry.circuitReason = slot.circuitReason as RateLimitSubtype;
           }
-          const queued = this.queue.splice(0);
-          for (const item of queued) {
-            this.features[item.feature].queueRejections += 1;
-            item.reject(
-              new GroqManagerRejectionError(
-                'circuit_open',
-                'Groq shared circuit breaker is OPEN.',
-                slot.waitMs,
-              ),
-            );
-          }
-          return;
+          this.rejectOpenQueuedTasks(Date.now());
+          continue;
         }
 
         if (slot.status === 'wait' || slot.status === 'busy') {
@@ -577,18 +641,19 @@ export class GroqRequestManager {
           return;
         }
 
-        // Acquired distributed slot (or Redis became unavailable mid-flight -> run under local cap)
+        // Re-locate in case another item changed index during async Redis await
+        const idx = this.queue.indexOf(candidate);
         const acquiredDistributed = slot.status === 'acquired';
-        const next = this.queue.shift();
-        if (!next) {
+        if (idx < 0) {
           if (acquiredDistributed) {
             await this.redis.releaseAiSlot(leaseToken);
           }
-          return;
+          continue;
         }
+        const [next] = this.queue.splice(idx, 1);
 
-        if (circuit.state === 'HALF_OPEN') {
-          this.halfOpenProbeInFlight = true;
+        if (candidateCircuit.state === 'HALF_OPEN') {
+          entry.halfOpenProbeInFlight = true;
         }
         this.activeRequests += 1;
         this.lastDispatchAt = Date.now();
@@ -604,8 +669,8 @@ export class GroqRequestManager {
               await this.redis.releaseAiSlot(leaseToken);
             }
             this.activeRequests = Math.max(0, this.activeRequests - 1);
-            if (this.circuitState === 'HALF_OPEN') {
-              this.halfOpenProbeInFlight = false;
+            if (entry.circuitState === 'HALF_OPEN') {
+              entry.halfOpenProbeInFlight = false;
             }
             this.drain();
           }
@@ -616,7 +681,12 @@ export class GroqRequestManager {
     }
   }
 
-  recordSuccess(feature: AiFeature, latencyMs: number, rateLimit?: GroqRateLimitInfo): void {
+  recordSuccess(
+    feature: AiFeature,
+    latencyMs: number,
+    rateLimit?: GroqRateLimitInfo,
+    model?: string,
+  ): void {
     const f = this.features[feature];
     f.successes += 1;
     f.totalLatencyMs += latencyMs;
@@ -627,29 +697,35 @@ export class GroqRequestManager {
       this.lastRateLimit = rateLimit;
     }
 
-    const prev = this.circuitState;
-    this.consecutiveRateLimits = 0;
-    this.halfOpenProbeInFlight = false;
+    const modelKey = normalizeModelKey(model);
+    const entry = this.getOrCreateCircuit(modelKey);
+    const prev = entry.circuitState;
+    entry.consecutiveRateLimits = 0;
+    entry.halfOpenProbeInFlight = false;
     if (prev !== 'CLOSED') {
-      this.circuitState = 'CLOSED';
-      this.circuitReason = null;
-      this.openUntil = 0;
-      void this.redis.clearSharedAiCircuit();
-      logger.info({ from: prev, to: 'CLOSED', feature }, 'Groq circuit breaker recovered');
+      entry.circuitState = 'CLOSED';
+      entry.circuitReason = null;
+      entry.openUntil = 0;
+      void this.redis.clearSharedAiCircuit(modelKey);
+      logger.info({ from: prev, to: 'CLOSED', feature, model: modelKey }, 'Groq circuit breaker recovered');
     }
   }
 
-  recordTimeout(feature: AiFeature, latencyMs: number): void {
+  recordTimeout(feature: AiFeature, latencyMs: number, model?: string): void {
     const f = this.features[feature];
     f.timeouts += 1;
     f.lastLatencyMs = latencyMs;
-    this.halfOpenProbeInFlight = false;
+    const entry = this.circuitsByModel.get(normalizeModelKey(model));
+    if (entry) {
+      entry.halfOpenProbeInFlight = false;
+    }
   }
 
   recordRateLimit(
     feature: AiFeature,
     latencyMs: number,
     rateLimit?: GroqRateLimitInfo,
+    model?: string,
   ): void {
     const f = this.features[feature];
     f.rateLimits429 += 1;
@@ -659,14 +735,16 @@ export class GroqRequestManager {
       this.lastRateLimit = rateLimit;
     }
 
-    this.consecutiveRateLimits += 1;
-    this.halfOpenProbeInFlight = false;
+    const modelKey = normalizeModelKey(model);
+    const entry = this.getOrCreateCircuit(modelKey);
+    entry.consecutiveRateLimits += 1;
+    entry.halfOpenProbeInFlight = false;
 
     const isDaily = rateLimit?.limitType === 'rpd';
     const shouldTrip =
-      this.circuitState === 'HALF_OPEN' ||
+      entry.circuitState === 'HALF_OPEN' ||
       isDaily ||
-      this.consecutiveRateLimits >= this.config.circuitThreshold;
+      entry.consecutiveRateLimits >= this.config.circuitThreshold;
 
     if (shouldTrip) {
       let cooldownMs: number;
@@ -696,21 +774,22 @@ export class GroqRequestManager {
         );
       }
 
-      const previousState = this.circuitState;
-      this.circuitState = 'OPEN';
-      this.circuitReason = rateLimit?.limitType ?? 'unknown';
-      this.openUntil = Date.now() + cooldownMs;
-      void this.redis.setSharedAiCircuit(this.openUntil, this.circuitReason, Date.now());
+      const previousState = entry.circuitState;
+      entry.circuitState = 'OPEN';
+      entry.circuitReason = rateLimit?.limitType ?? 'unknown';
+      entry.openUntil = Date.now() + cooldownMs;
+      void this.redis.setSharedAiCircuit(entry.openUntil, entry.circuitReason, Date.now(), modelKey);
 
       logger.warn(
         {
           from: previousState,
           to: 'OPEN',
           feature,
-          limitType: this.circuitReason,
-          consecutiveRateLimits: this.consecutiveRateLimits,
+          model: modelKey,
+          limitType: entry.circuitReason,
+          consecutiveRateLimits: entry.consecutiveRateLimits,
           cooldownMs,
-          resetAt: new Date(this.openUntil).toISOString(),
+          resetAt: new Date(entry.openUntil).toISOString(),
           rateLimit: this.lastRateLimit,
         },
         'Groq circuit breaker opened after HTTP 429 rate-limit response',
@@ -718,19 +797,24 @@ export class GroqRequestManager {
     }
   }
 
-  recordError(feature: AiFeature, latencyMs: number): void {
+  recordError(feature: AiFeature, latencyMs: number, model?: string): void {
     const f = this.features[feature];
     f.errors += 1;
     f.lastLatencyMs = latencyMs;
-    this.halfOpenProbeInFlight = false;
+    const entry = this.circuitsByModel.get(normalizeModelKey(model));
+    if (entry) {
+      entry.halfOpenProbeInFlight = false;
+    }
   }
 
   recordFallback(feature: AiFeature): void {
     this.features[feature].fallbacks += 1;
   }
 
-  getMetricsSnapshot(): GroqMetricsSnapshot {
-    const circuit = this.getCircuitState();
+  getMetricsSnapshot(model?: string): GroqMetricsSnapshot {
+    const key = model !== undefined ? normalizeModelKey(model) : this.getSnapshotCircuitKey();
+    const circuit = this.getCircuitState(Date.now(), key);
+    const entry = this.circuitsByModel.get(key);
     const clonedFeatures = {
       commentary: { ...this.features.commentary },
       ask: { ...this.features.ask },
@@ -739,13 +823,13 @@ export class GroqRequestManager {
     };
     return {
       circuitState: circuit.state,
-      circuitReason: circuit.state === 'CLOSED' ? null : this.circuitReason,
+      circuitReason: circuit.state === 'CLOSED' ? null : (entry?.circuitReason ?? null),
       circuitResetAt:
-        circuit.state === 'OPEN' && this.openUntil > 0
-          ? new Date(this.openUntil).toISOString()
+        circuit.state === 'OPEN' && entry && entry.openUntil > 0
+          ? new Date(entry.openUntil).toISOString()
           : null,
       circuitCooldownRemainingMs: circuit.cooldownRemainingMs,
-      consecutiveRateLimits: this.consecutiveRateLimits,
+      consecutiveRateLimits: entry?.consecutiveRateLimits ?? 0,
       activeRequests: this.activeRequests,
       queueLength: this.queue.length,
       distributedCoordination: this.redis.isConnected() ? 'redis_shared' : 'local_only',

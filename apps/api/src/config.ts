@@ -5,6 +5,7 @@ import { parse as parseDotenv } from 'dotenv';
 import { z } from 'zod';
 
 const DEFAULT_GROQ_MODEL = 'qwen/qwen3.8-27b';
+const DEFAULT_GROQ_MODERATION_MODEL = 'openai/gpt-oss-safeguard-20b';
 
 const PLACEHOLDER_KEY_PATTERNS = [
   /^your[-_]/i,
@@ -140,6 +141,8 @@ const environment = z
     DEMO_MAX_OVERS: z.coerce.number().int().min(1).max(50).default(20),
     GROQ_API_KEY: z.string().optional(),
     GROQ_MODEL: z.string().trim().min(1).default(DEFAULT_GROQ_MODEL),
+    GROQ_MODERATION_MODEL: z.string().optional(),
+    GROQ_MODERATION_TIMEOUT_MS: z.coerce.number().int().min(500).max(30000).default(12000),
     GROQ_TIMEOUT_MS: z.coerce.number().int().min(500).max(15000).default(4000),
     AI_COMMENTARY_CONCURRENCY: z.coerce.number().int().min(1).max(10).default(2),
     AI_COMMENTARY_BATCH_SIZE: z.coerce.number().int().min(1).max(5).default(3),
@@ -235,6 +238,8 @@ export function getGroqConfig(): {
   apiKey: string | null;
   keyStatus: GroqKeyStatus;
   model: string;
+  moderationModel: string;
+  moderationTimeoutMs: number;
   timeoutMs: number;
   commentaryConcurrency: number;
 } {
@@ -254,6 +259,8 @@ export function getGroqConfig(): {
     apiKey: keyValidation.sanitizedKey,
     keyStatus: keyValidation.status,
     model: rawModel || DEFAULT_GROQ_MODEL,
+    moderationModel: process.env.GROQ_MODERATION_MODEL?.trim() || DEFAULT_GROQ_MODERATION_MODEL,
+    moderationTimeoutMs: config.GROQ_MODERATION_TIMEOUT_MS,
     timeoutMs: parsedTimeout?.success ? parsedTimeout.data : config.GROQ_TIMEOUT_MS,
     commentaryConcurrency: parsedConc?.success
       ? parsedConc.data

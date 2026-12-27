@@ -50,7 +50,9 @@ Phase 3–7 environment options:
 - `SIMULATOR_INTERVAL_MS` — simulator tick interval in milliseconds (defaults to `2500`).
 - `DEMO_MAX_OVERS` — innings overs for the `demo` match (defaults to `20`).
 - `GROQ_API_KEY` — optional Groq REST API key for LLM commentary, Ask the Match, chat moderation, and Crowd vs AI reasoning (never committed to `.env.example` or logs).
-- `GROQ_MODEL` — Groq model identifier (defaults to `qwen/qwen3.8-27b`).
+- `GROQ_MODEL` — Groq model identifier for commentary and other match features (defaults to `qwen/qwen3.8-27b`).
+- `GROQ_MODERATION_MODEL` — optional dedicated Groq model identifier for chat moderation (defaults to `openai/gpt-oss-safeguard-20b`). Shares global concurrency and priority scheduling while maintaining an isolated per-model circuit breaker (local and in Redis under `krikbuzz:ai:circuit:<model>`) so background commentary exhaustion on `GROQ_MODEL` does not lock out chat moderation.
+- `GROQ_MODERATION_TIMEOUT_MS` — chat classification timeout in ms (defaults to `12000`).
 - `GROQ_TIMEOUT_MS` — Groq HTTP timeout in ms (defaults to `4000`).
 - `AI_COMMENTARY_CONCURRENCY` — bounded async commentary worker concurrency (defaults to `2`).
 

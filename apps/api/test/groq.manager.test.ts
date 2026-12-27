@@ -646,4 +646,64 @@ describe('Groq Request Manager, Rate Limiting, Circuit Breaker & Feature Optimiz
       commentary: 'Clean single tucked behind square leg on six.',
     });
   });
+
+  it('isolates GROQ_MODERATION_MODEL circuit state so commentary RPD exhaustion on GROQ_MODEL does not lock out chat moderation', async () => {
+    process.env.GROQ_API_KEY = TEST_VALID_KEY;
+    const origModel = process.env.GROQ_MODEL;
+    const origModModel = process.env.GROQ_MODERATION_MODEL;
+    process.env.GROQ_MODEL = 'qwen/qwen3.8-27b';
+    process.env.GROQ_MODERATION_MODEL = 'openai/gpt-oss-safeguard-20b';
+
+    try {
+      groqRequestManager.reset({ minIntervalMs: 0, circuitThreshold: 1 });
+      const fanToken = await signupFan('Mod Isolated Fan', 'mod.isolated@example.com');
+
+      const seenModels: string[] = [];
+      setGroqTransport(async ({ model }) => {
+        seenModels.push(model);
+        if (model === 'qwen/qwen3.8-27b') {
+          throw new GroqUnavailableError('rate_limited', 'RPD reached for qwen/qwen3.8-27b', {
+            httpStatus: 429,
+            providerCode: 'rate_limit_exceeded',
+            retryable: false,
+            rateLimit: {
+              limitRequests: 100,
+              remainingRequests: 0,
+              resetRequestsMs: 12 * 3_600_000,
+              limitType: 'rpd',
+            },
+          });
+        }
+        return 'SAFE';
+      });
+
+      // Trigger RPD exhaustion on commentary model -> opens qwen/qwen3.8-27b circuit
+      await expect(
+        completeWithGroq([{ role: 'user', content: 'Ball 1 summary' }], {
+          feature: 'commentary',
+          matchId: 'demo',
+          maxRetries: 0,
+        }),
+      ).rejects.toMatchObject({ code: 'rate_limited' });
+
+      expect(groqRequestManager.isCircuitOpen(Date.now(), 'qwen/qwen3.8-27b')).toBe(true);
+      expect(groqRequestManager.isCircuitOpen(Date.now(), 'openai/gpt-oss-safeguard-20b')).toBe(
+        false,
+      );
+
+      // Chat moderation routes via GROQ_MODERATION_MODEL and still succeeds!
+      const chatRes = await request(app)
+        .post('/api/matches/demo/chat')
+        .set('Authorization', `Bearer ${fanToken}`)
+        .send({ text: 'Awesome powerplay hit!' });
+      expect(chatRes.status).toBe(201);
+      expect(chatRes.body.message.text).toBe('Awesome powerplay hit!');
+      expect(seenModels).toContain('openai/gpt-oss-safeguard-20b');
+    } finally {
+      if (origModel === undefined) delete process.env.GROQ_MODEL;
+      else process.env.GROQ_MODEL = origModel;
+      if (origModModel === undefined) delete process.env.GROQ_MODERATION_MODEL;
+      else process.env.GROQ_MODERATION_MODEL = origModModel;
+    }
+  });
 });
