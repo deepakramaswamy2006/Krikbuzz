@@ -96,10 +96,10 @@ small { font-size: 12px; }
 .skip-link { position: fixed; top: -100px; left: 12px; z-index: 60; background: #19D69A; color: #0b1020; padding: 12px; border-radius: 8px; }
 .skip-link:focus { top: 8px; }
 .home-hero { position: relative; overflow: hidden; isolation: isolate; background: #142b31; min-height: 480px; border-bottom: 1px solid #304057; }
-.hero-photo { position: absolute; inset: -8% 0 -12%; z-index: -2; background: #19362e url('/images/stadium-dusk.webp') center 65% / cover no-repeat; }
+.hero-photo { position: absolute; inset: -8% 0 -12%; z-index: -2; background: #19362e url('/images/match-hub-hero.jpg') center 62% / cover no-repeat; }
 .hero-shade { position: absolute; inset: 0; z-index: -1; background:
-  linear-gradient(90deg, #0b1020fa 0%, #0b1020e8 23%, #0b1020a0 46%, #0b10202b 75%, #0b102045 100%),
-  linear-gradient(0deg, #0b1020 0%, #0b102085 23%, #101b3540 70%, #0b10203a 100%); }
+  linear-gradient(90deg, #0b1020ef 0%, #0b1020d8 26%, #0b102080 48%, #0b102024 76%, #0b10203d 100%),
+  linear-gradient(0deg, #0b1020 0%, #0b10207a 22%, #101b3536 70%, #0b102033 100%); }
 .hero-grid { min-height: 445px; display: flex; align-items: center; justify-content: space-between; gap: 28px; padding-block: 42px 28px; }
 .hero-copy { max-width: 670px; }
 .hero-kicker { display: flex; align-items: center; gap: 10px; color: #c6d9d4; font-size: 10px; }
